@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Molecular model</title>
+<script src="https://cdn.jsdelivr.net/npm/3dmol@2.5.5/build/3Dmol-min.js"></script>
+<script src="molecules.js"></script>
+<script src="codec.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font-family: system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; background: #fff; }
+  #viewer { position: relative; flex: 1; min-height: 220px; }
+  #controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+              padding: 8px; border-top: 1px solid #ddd; background: #fafafa; }
+  button { font: inherit; font-size: 14px; padding: 4px 12px; cursor: pointer;
+           border: 2px solid var(--c, #777); border-radius: 6px; background: #fff; color: #222; }
+  button[aria-pressed="true"] { background: var(--c, #777); color: #fff; }
+  .hint { margin-left: auto; font-size: 12px; color: #666; }
+  .message { margin: 2em; color: #555; }
+</style>
+</head>
+<body>
+<div id="viewer" role="img" aria-label="Rotatable 3D molecular model"></div>
+<div id="controls"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  const COLORS  = { plane: ['#2563eb', '#d97706', '#7c3aed', '#db2777', '#0d9488'],
+                    axis:  ['#059669', '#dc2626', '#0891b2', '#65a30d'],
+                    point: ['#4b5563'] };
+  const OPACITY = 0.35;               // plane transparency (0–1)
+  const ZOOM    = 1.6;                // extra zoom after fitting the model
+
+  const viewerEl = document.getElementById('viewer');
+  const controls = document.getElementById('controls');
+
+  // ---- read the settings from ?k=CODE (no code = free exploration) ----
+  const code = new URLSearchParams(location.search).get('k');
+  const s = code ? ChemModelsCode.decode(code)
+                 : { mol: Object.keys(CHEM_MOLECULES)[0], show: [], labels: true, controls: 'all', spin: false };
+  const mol = s && CHEM_MOLECULES[s.mol];
+  if (!mol) {
+    viewerEl.innerHTML = '<p class="message">This model link isn’t working. Please let your instructor know.</p>';
+    return;
+  }
+
+  // ---- symmetry elements and their colours ----
+  const elements = mol.elements.map(e => Object.assign({}, e, { show: s.show.includes(e.id) }));
+  // With labels hidden, colours follow the order of the highlighted elements only,
+  // so a colour never hints at which element it is.
+  const used = { plane: 0, axis: 0, point: 0 };
+  (s.labels ? elements : elements.filter(e => e.show))
+    .forEach(e => { const p = COLORS[e.type]; e.color = p[used[e.type]++ % p.length]; });
+  const drawable = elements.filter(e => e.color);
+
+  // ---- molecule ----
+  const viewer = $3Dmol.createViewer(viewerEl, { backgroundColor: 'white', antialias: true });
+  const model  = viewer.addModel(mol.xyz, 'xyz');
+  viewer.setStyle({}, { stick: { radius: 0.12 }, sphere: { scale: 0.28 } });   // ball-and-stick
+
+  const atoms  = model.selectedAtoms({});
+  const centre = ['x', 'y', 'z'].map(k => atoms.reduce((t, a) => t + a[k], 0) / atoms.length);
+  const SIZE   = mol.size || 0.7 + Math.max(...atoms.map(a =>
+                   Math.hypot(a.x - centre[0], a.y - centre[1], a.z - centre[2])));
+
+  // ---- small vector helpers ----
+  const xyz   = a => ({ x: a[0], y: a[1], z: a[2] });
+  const dot   = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+  const unit  = a => { const l = Math.hypot(...a); return a.map(c => c / l); };
+  const cross = (a, b) => [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+
+  function label(el, position) {
+    if (!s.labels) return;
+    viewer.addLabel(el.label, { position, fontSize: 16, fontColor: 'white',
+                                backgroundColor: el.color, backgroundOpacity: 0.9 });
+  }
+
+  function addPlane(el) {
+    const n = unit(el.normal), p = el.point || centre;
+    let up = [0, 1, 0];                                  // keep plane edges vertical where possible
+    if (Math.abs(dot(up, n)) > 0.99) up = [1, 0, 0];     // horizontal planes (σh)
+    const u = unit(up.map((c, i) => c - dot(up, n) * n[i]));
+    const w = cross(n, u);
+    const corner = (a, b) => xyz(p.map((c, i) => c + a*SIZE*w[i] + b*SIZE*u[i]));
+    const C = [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1)];
+    viewer.addCustom({ vertexArr: C, normalArr: C.map(() => xyz(n)),
+                       faceArr: [0,1,2, 0,2,3, 0,2,1, 0,3,2],              // both faces
+                       color: el.color, opacity: OPACITY });
+    C.forEach((c, i) => viewer.addCylinder({ start: c, end: C[(i + 1) % 4], radius: 0.015,
+                                             color: el.color, fromCap: 1, toCap: 1 }));
+    label(el, C[1]);
+  }
+
+  function addAxis(el) {
+    const d = unit(el.dir), p = el.point || centre, L = SIZE * 1.25;
+    const a = xyz(p.map((c, i) => c - L * d[i])), b = xyz(p.map((c, i) => c + L * d[i]));
+    viewer.addCylinder({ start: a, end: b, radius: 0.03, color: el.color,
+                         dashed: true, dashLength: 0.15, gapLength: 0.1 });
+    label(el, b);
+  }
+
+  function addPoint(el) {
+    const p = xyz(el.point || centre);
+    viewer.addSphere({ center: p, radius: 0.1, color: el.color });
+    label(el, p);
+  }
+
+  const DRAW = { plane: addPlane, axis: addAxis, point: addPoint };
+  function draw(list) {
+    viewer.removeAllShapes();
+    viewer.removeAllLabels();
+    (list || drawable.filter(e => e.show)).forEach(e => DRAW[e.type](e));
+    viewer.render();
+  }
+
+  // ---- buttons ----
+  function button(text, color, pressed, onClick) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = text;
+    if (color) b.style.setProperty('--c', color);
+    if (pressed !== null) b.setAttribute('aria-pressed', pressed);
+    b.addEventListener('click', () => onClick(b));
+    controls.append(b);
+  }
+  const highlighted = drawable.filter(e => e.show);
+  let mode = s.controls;
+  if (!s.labels && mode === 'all') mode = 'shown';     // buttons would name the elements
+
+  if (s.labels && mode !== 'none') {
+    (mode === 'all' ? drawable : highlighted).forEach(e => button(e.label, e.color, e.show, b => {
+      e.show = !e.show; b.setAttribute('aria-pressed', e.show); draw();
+    }));
+  } else if (!s.labels && mode === 'shown' && highlighted.length) {
+    let on = true;                                     // one neutral on/off switch
+    button('Highlight', highlighted[0].color, true, b => {
+      on = !on; highlighted.forEach(e => { e.show = on; }); b.setAttribute('aria-pressed', on); draw();
+    });
+  }
+  let spinning = !!s.spin;
+  button('Spin', null, spinning, b => {
+    spinning = !spinning; viewer.spin(spinning ? 'y' : false, 0.5); b.setAttribute('aria-pressed', spinning);
+  });
+  button('Reset view', null, null, () => { viewer.setView(home); viewer.render(); });
+  controls.insertAdjacentHTML('beforeend', '<span class="hint">Drag to rotate</span>');
+
+  if (s.labels) viewerEl.setAttribute('aria-label', 'Rotatable 3D model of ' + mol.name);
+
+  // Let the mouse wheel scroll the Canvas page instead of zooming the molecule
+  viewerEl.addEventListener('wheel', e => e.stopPropagation(), true);
+
+  // ---- starting view: fit everything that could be shown, then tilt and turn ----
+  const view = mol.view || { tilt: 15, turn: -35 };
+  draw(drawable);
+  viewer.zoomTo();
+  viewer.rotate(view.tilt, 'x');
+  viewer.rotate(view.turn, 'y');
+  viewer.zoom(mol.zoom || ZOOM);
+  draw();
+  const home = viewer.getView();
+  if (spinning) viewer.spin('y', 0.5);
+})();
+</script>
+</body>
+</html>
