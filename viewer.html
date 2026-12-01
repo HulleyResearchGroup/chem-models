@@ -11,11 +11,12 @@
   html, body { margin: 0; height: 100%; overflow: hidden; font-family: system-ui, sans-serif; }
   body { display: flex; flex-direction: column; background: #fff; }
   #viewer { position: relative; flex: 1; min-height: 220px; }
-  #controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
-              padding: 8px; border-top: 1px solid #ddd; background: #fafafa; }
-  button { font: inherit; font-size: 14px; padding: 4px 12px; cursor: pointer;
+  #controls { display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
+              padding: 7px 8px; border-top: 1px solid #ddd; background: #fafafa; }
+  button { font: inherit; font-size: 13px; padding: 3px 10px; cursor: pointer; white-space: nowrap;
            border: 2px solid var(--c, #777); border-radius: 6px; background: #fff; color: #222; }
   button[aria-pressed="true"] { background: var(--c, #777); color: #fff; }
+  .gap { flex: 0 0 6px; }
   .hint { margin-left: auto; font-size: 12px; color: #666; }
   .message { margin: 2em; color: #555; }
 </style>
@@ -28,92 +29,172 @@
 (function () {
   'use strict';
 
-  const COLORS  = { plane: ['#2563eb', '#d97706', '#7c3aed', '#db2777', '#0d9488'],
-                    axis:  ['#059669', '#dc2626', '#0891b2', '#65a30d'],
-                    point: ['#4b5563'] };
-  const OPACITY = 0.35;               // plane transparency (0–1)
-  const ZOOM    = 1.6;                // extra zoom after fitting the model
+  const PALETTE = {
+    axis:     ['#059669', '#dc2626', '#0891b2', '#65a30d'],
+    improper: ['#9333ea', '#c026d3', '#7c2d12'],
+    plane:    ['#2563eb', '#d97706', '#db2777', '#0d9488', '#475569'],
+    point:    ['#4b5563'],
+  };
+  const OPACITY  = 0.38;          // plane transparency (0–1)
+  const SWEEP_MS = 10000;        // one full turn of a sweeping ∞ element
+  const REDUCED  = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   const viewerEl = document.getElementById('viewer');
   const controls = document.getElementById('controls');
 
-  // ---- read the settings from ?k=CODE (no code = free exploration) ----
+  // ---- settings from ?k=CODE (no code = free exploration) ----
   const code = new URLSearchParams(location.search).get('k');
+  const first = CHEM_MOLECULES.water ? 'water' : Object.keys(CHEM_MOLECULES)[0];
   const s = code ? ChemModelsCode.decode(code)
-                 : { mol: Object.keys(CHEM_MOLECULES)[0], show: [], labels: true, controls: 'all', spin: false };
+                 : { mol: first, show: [], labels: true, controls: 'all', spin: false };
   const mol = s && CHEM_MOLECULES[s.mol];
   if (!mol) {
     viewerEl.innerHTML = '<p class="message">This model link isn’t working. Please let your instructor know.</p>';
     return;
   }
 
-  // ---- symmetry elements and their colours ----
-  const elements = mol.elements.map(e => Object.assign({}, e, { show: s.show.includes(e.id) }));
-  // With labels hidden, colours follow the order of the highlighted elements only,
+  // ---- symmetry elements, grouped into classes (e.g. the four C₃ axes) ----
+  const classes = [];
+  mol.elements.forEach(src => {
+    const e = Object.assign({}, src, { show: s.show.includes(src.id) || s.show.includes(src.cls) });
+    let c = classes.find(k => k.cls === e.cls);
+    if (!c) { c = { cls: e.cls, label: e.label, type: e.type, members: [], infinite: false }; classes.push(c); }
+    c.members.push(e);
+    if (e.sweep) c.infinite = true;
+    e.klass = c;
+  });
+  // With labels hidden, colours follow the order of the highlighted classes only,
   // so a colour never hints at which element it is.
-  const used = { plane: 0, axis: 0, point: 0 };
-  (s.labels ? elements : elements.filter(e => e.show))
-    .forEach(e => { const p = COLORS[e.type]; e.color = p[used[e.type]++ % p.length]; });
-  const drawable = elements.filter(e => e.color);
+  const used = { axis: 0, improper: 0, plane: 0, point: 0 };
+  (s.labels ? classes : classes.filter(c => c.members.some(e => e.show)))
+    .forEach(c => { const p = PALETTE[c.type]; c.color = p[used[c.type]++ % p.length]; });
+  const drawable = classes.filter(c => c.color);
+  const shownMembers = () => [].concat(...drawable.map(c => c.members.filter(e => e.show)));
 
   // ---- molecule ----
-  const viewer = $3Dmol.createViewer(viewerEl, { backgroundColor: 'white', antialias: true });
+  const viewer = $3Dmol.createViewer(viewerEl, { backgroundColor: 'white', antialias: true,
+                                                 minimumZoomToDistance: 0.1 });
   const model  = viewer.addModel(mol.xyz, 'xyz');
-  viewer.setStyle({}, { stick: { radius: 0.12 }, sphere: { scale: 0.28 } });   // ball-and-stick
+  viewer.setStyle({ model: model }, { stick: { radius: 0.12, colorscheme: 'Jmol' },             // ball-and-stick,
+                                     sphere: { scale: 0.28, colorscheme: 'Jmol' } });     // CPK colours
 
   const atoms  = model.selectedAtoms({});
   const centre = ['x', 'y', 'z'].map(k => atoms.reduce((t, a) => t + a[k], 0) / atoms.length);
-  const SIZE   = mol.size || 0.7 + Math.max(...atoms.map(a =>
-                   Math.hypot(a.x - centre[0], a.y - centre[1], a.z - centre[2])));
+  const reach  = Math.max(...atoms.map(a => Math.hypot(a.x - centre[0], a.y - centre[1], a.z - centre[2])));
+  const SIZE   = mol.size || 0.7 + reach;              // radius of the drawn planes (Å)
+  const SC     = SIZE / 1.5;                           // scales line widths and dashes
+  const AXLEN  = SIZE * 1.25;
+  const atomAtCentre = atoms.some(a => Math.hypot(a.x - centre[0], a.y - centre[1], a.z - centre[2]) < 0.05);
 
-  // ---- small vector helpers ----
+  // ---- vector helpers ----
   const xyz   = a => ({ x: a[0], y: a[1], z: a[2] });
+  const add   = (a, b, k) => a.map((c, i) => c + (k === undefined ? 1 : k) * b[i]);
   const dot   = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
   const unit  = a => { const l = Math.hypot(...a); return a.map(c => c / l); };
   const cross = (a, b) => [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+  const rotY  = (v, t) => [v[0]*Math.cos(t) + v[2]*Math.sin(t), v[1], -v[0]*Math.sin(t) + v[2]*Math.cos(t)];
 
-  function label(el, position) {
-    if (!s.labels) return;
-    viewer.addLabel(el.label, { position, fontSize: 16, fontColor: 'white',
-                                backgroundColor: el.color, backgroundOpacity: 0.9 });
-  }
-
-  function addPlane(el) {
-    const n = unit(el.normal), p = el.point || centre;
-    let up = [0, 1, 0];                                  // keep plane edges vertical where possible
-    if (Math.abs(dot(up, n)) > 0.99) up = [1, 0, 0];     // horizontal planes (σh)
+  function basis(n) {                       // two in-plane directions; u is "up" where possible
+    let up = [0, 1, 0];
+    if (Math.abs(dot(up, n)) > 0.99) up = [1, 0, 0];
     const u = unit(up.map((c, i) => c - dot(up, n) * n[i]));
-    const w = cross(n, u);
-    const corner = (a, b) => xyz(p.map((c, i) => c + a*SIZE*w[i] + b*SIZE*u[i]));
-    const C = [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1)];
-    viewer.addCustom({ vertexArr: C, normalArr: C.map(() => xyz(n)),
-                       faceArr: [0,1,2, 0,2,3, 0,2,1, 0,3,2],              // both faces
-                       color: el.color, opacity: OPACITY });
-    C.forEach((c, i) => viewer.addCylinder({ start: c, end: C[(i + 1) % 4], radius: 0.015,
-                                             color: el.color, fromCap: 1, toCap: 1 }));
-    label(el, C[1]);
+    return [u, cross(n, u)];
   }
 
-  function addAxis(el) {
-    const d = unit(el.dir), p = el.point || centre, L = SIZE * 1.25;
-    const a = xyz(p.map((c, i) => c - L * d[i])), b = xyz(p.map((c, i) => c + L * d[i]));
-    viewer.addCylinder({ start: a, end: b, radius: 0.03, color: el.color,
-                         dashed: true, dashLength: 0.15, gapLength: 0.1 });
-    label(el, b);
+  function disc(n, p, R, color, opacity, rimWidth, list) {
+    const [u, w] = basis(n), N = 60;
+    const pt = (a, r) => xyz(add(p, add(w.map(c => c * Math.cos(a) * r), u.map(c => c * Math.sin(a) * r))));
+    const V = [xyz(p)], F = [];
+    for (let k = 0; k < N; k++) V.push(pt(2 * Math.PI * k / N, R));
+    for (let k = 0; k < N; k++) F.push(0, 1 + (k + 1) % N, 1 + k);   // wound to match the normal n
+    list.push(viewer.addCustom({ vertexArr: V, normalArr: V.map(() => xyz(n)), faceArr: F, color, opacity }));
+    if (rimWidth) {                            // a solid rim so the edge reads clearly
+      const M = 40;
+      for (let k = 0; k < M; k++) {
+        list.push(viewer.addCylinder({ start: pt(2 * Math.PI * k / M, R), end: pt(2 * Math.PI * (k + 1) / M, R),
+                                       radius: rimWidth, color, fromCap: 1, toCap: 1 }));
+      }
+    }
   }
 
-  function addPoint(el) {
-    const p = xyz(el.point || centre);
-    viewer.addSphere({ center: p, radius: 0.1, color: el.color });
-    label(el, p);
+  const label = (text, pos, color) => viewer.addLabel(text, {
+    position: xyz(pos), fontSize: 15, fontColor: 'white', backgroundColor: color, backgroundOpacity: 0.9,
+    padding: 3 });
+
+  // Each draw function adds shapes to `list` and returns where its label belongs.
+  function drawPlane(e, n, list) {
+    const p = centre;
+    disc(n, p, SIZE, e.klass.color, OPACITY, 0.014 * SC, list);
+    const [u, w] = basis(n);
+    return e.sweep ? add(p, u, -SIZE) : add(p, add(w.map(c => c * 0.71), u.map(c => c * -0.71)), SIZE);
+  }
+  function drawAxis(e, d, list) {
+    const a = add(centre, d, -AXLEN), b = add(centre, d, AXLEN);
+    list.push(viewer.addCylinder({ start: xyz(a), end: xyz(b), radius: 0.03 * SC, color: e.klass.color,
+                                   dashed: true, dashLength: 0.15 * SC, gapLength: 0.1 * SC }));
+    return b;
+  }
+  function drawImproper(e, d, list) {
+    const a = add(centre, d, -AXLEN * 1.08), b = add(centre, d, AXLEN * 1.08);
+    list.push(viewer.addCylinder({ start: xyz(a), end: xyz(b), radius: 0.022 * SC, color: e.klass.color,
+                                   dashed: true, dashLength: 0.05 * SC, gapLength: 0.09 * SC }));
+    disc(d, centre, atomAtCentre ? 0.8 : 0.45 * SC, e.klass.color, 0.35, 0, list);   // the reflection part
+    return a;
+  }
+  function drawPoint(e, list) {
+    list.push(viewer.addSphere({ center: xyz(centre), radius: atomAtCentre ? 0.72 : 0.12 * SC,
+                                 color: e.klass.color, opacity: atomAtCentre ? 0.45 : 1 }));
+    return add(centre, [0.25, -0.25, 0], SC);
+  }
+  function drawElement(e, list, t) {
+    const v = e.type === 'plane' ? e.normal : e.dir;
+    const d = e.sweep && !REDUCED ? rotY(v, t) : v;
+    if (e.type === 'plane')    return drawPlane(e, unit(d), list);
+    if (e.type === 'axis')     return drawAxis(e, unit(d), list);
+    if (e.type === 'improper') return drawImproper(e, unit(d), list);
+    return drawPoint(e, list);
   }
 
-  const DRAW = { plane: addPlane, axis: addAxis, point: addPoint };
-  function draw(list) {
+  // ---- drawing: static elements, plus a fast loop for sweeping (∞) elements ----
+  let sweepShapes = [], sweepLabels = [], frame = null;
+  const angle = now => 2 * Math.PI * (now % SWEEP_MS) / SWEEP_MS;
+
+  function draw() {
     viewer.removeAllShapes();
     viewer.removeAllLabels();
-    (list || drawable.filter(e => e.show)).forEach(e => DRAW[e.type](e));
+    sweepShapes = []; sweepLabels = [];
+    const labelled = new Set(), t = angle(performance.now());
+    shownMembers().forEach(e => {
+      const pos = drawElement(e, e.sweep ? sweepShapes : [], t);
+      if (s.labels && !labelled.has(e.klass)) {          // one label per class
+        labelled.add(e.klass);
+        const l = label(e.label, pos, e.klass.color);
+        if (e.sweep && e.type === 'axis') sweepLabels.push({ e, l });
+      }
+    });
     viewer.render();
+    if (!frame && !REDUCED && shownMembers().some(e => e.sweep)) frame = requestAnimationFrame(tick);
+  }
+
+  let last = 0;
+  function tick(now) {
+    frame = null;
+    const sweeping = shownMembers().filter(e => e.sweep);
+    if (!sweeping.length) return;
+    if (now - last > 33) {                               // about 30 frames a second
+      last = now;
+      sweepShapes.forEach(sh => viewer.removeShape(sh));
+      sweepShapes = [];
+      const t = angle(now);
+      sweeping.forEach(e => {
+        const pos = drawElement(e, sweepShapes, t);
+        sweepLabels.filter(x => x.e === e).forEach(x => {
+          try { x.l.sprite.position.set(pos[0], pos[1], pos[2]); } catch (err) { /* label stays put */ }
+        });
+      });
+      viewer.render();
+    }
+    frame = requestAnimationFrame(tick);
   }
 
   // ---- buttons ----
@@ -125,21 +206,32 @@
     if (pressed !== null) b.setAttribute('aria-pressed', pressed);
     b.addEventListener('click', () => onClick(b));
     controls.append(b);
+    return b;
   }
-  const highlighted = drawable.filter(e => e.show);
+  const classText = c => (c.infinite ? '∞' : c.members.length > 1 ? c.members.length : '') + c.label;
+
   let mode = s.controls;
-  if (!s.labels && mode === 'all') mode = 'shown';     // buttons would name the elements
+  if (!s.labels && mode === 'all') mode = 'shown';      // buttons would name the elements
+  const highlighted = shownMembers();
 
   if (s.labels && mode !== 'none') {
-    (mode === 'all' ? drawable : highlighted).forEach(e => button(e.label, e.color, e.show, b => {
-      e.show = !e.show; b.setAttribute('aria-pressed', e.show); draw();
-    }));
+    drawable.forEach(c => {
+      const scope = mode === 'all' ? c.members : c.members.filter(e => e.show);
+      if (!scope.length) return;
+      button(classText(c), c.color, scope.some(e => e.show), b => {
+        const on = !scope.some(e => e.show);
+        scope.forEach(e => { e.show = on; });
+        b.setAttribute('aria-pressed', on);
+        draw();
+      });
+    });
   } else if (!s.labels && mode === 'shown' && highlighted.length) {
-    let on = true;                                     // one neutral on/off switch
-    button('Highlight', highlighted[0].color, true, b => {
+    let on = true;                                      // one neutral on/off switch
+    button('Highlight', highlighted[0].klass.color, true, b => {
       on = !on; highlighted.forEach(e => { e.show = on; }); b.setAttribute('aria-pressed', on); draw();
     });
   }
+  if (controls.children.length) controls.insertAdjacentHTML('beforeend', '<span class="gap"></span>');
   let spinning = !!s.spin;
   button('Spin', null, spinning, b => {
     spinning = !spinning; viewer.spin(spinning ? 'y' : false, 0.5); b.setAttribute('aria-pressed', spinning);
@@ -152,13 +244,17 @@
   // Let the mouse wheel scroll the Canvas page instead of zooming the molecule
   viewerEl.addEventListener('wheel', e => e.stopPropagation(), true);
 
-  // ---- starting view: fit everything that could be shown, then tilt and turn ----
+  // ---- starting view: fit the full reach of the symmetry elements, then tilt and turn ----
+  const R = AXLEN * 1.15, c = centre;
+  const ghost = viewer.addModel(['6', 'frame',
+    ...[[R, 0, 0], [-R, 0, 0], [0, R, 0], [0, -R, 0], [0, 0, R], [0, 0, -R]]
+      .map(v => 'He ' + v.map((x, i) => (x + c[i]).toFixed(3)).join(' '))].join('\n'), 'xyz');
+  viewer.setStyle({ model: ghost }, {});
   const view = mol.view || { tilt: 15, turn: -35 };
-  draw(drawable);
-  viewer.zoomTo();
+  viewer.zoomTo({ model: ghost });
   viewer.rotate(view.tilt, 'x');
   viewer.rotate(view.turn, 'y');
-  viewer.zoom(mol.zoom || ZOOM);
+  if (mol.zoom) viewer.zoom(mol.zoom);
   draw();
   const home = viewer.getView();
   if (spinning) viewer.spin('y', 0.5);
